@@ -143,6 +143,8 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - [ElevenLabs](https://elevenlabs.io) for their powerful Text-to-Speech API
 - [Streamlit](https://streamlit.io) for the intuitive web framework
 
+**NOTE** *pydub requires ffmpeg. Install with `sudo apt install ffmpeg`*
+
 ---
 
 <p align="center">Built with ❤️ using Streamlit & ElevenLabs API</p>

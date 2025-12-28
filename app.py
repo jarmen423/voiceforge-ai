@@ -12,6 +12,8 @@ Features:
     - Audio playback and MP3 download
     - Dark mode optimized UI
     - Robust error handling for API and file operations
+    - Deep Dive Podcast Mode: Convert text into a conversational dialogue
+      between two AI hosts using OpenAI for script generation
 
 Usage:
     Run the application with Streamlit:
@@ -19,14 +21,17 @@ Usage:
 
 Environment Variables:
     ELEVENLABS_API_KEY: Optional. Your ElevenLabs API key for authentication.
+    OPENAI_API_KEY: Optional. Your OpenAI API key for podcast script generation.
 
 Example:
     $ export ELEVENLABS_API_KEY="your_api_key_here"
+    $ export OPENAI_API_KEY="your_openai_key_here"
     $ streamlit run app.py
 """
 
 import os
 import io
+import json
 import streamlit as st
 import requests
 from dotenv import load_dotenv
@@ -379,6 +384,236 @@ def generate_speech(
         return None, f"🔌 **Connection Error**: {str(e)}"
 
 
+# --- Podcast Functions ---
+
+def generate_podcast_script(text: str, api_key: str, max_chars: int = 50000) -> tuple:
+    """Generate a podcast script from source text using OpenAI GPT-4o.
+
+    Converts the provided text into an engaging, natural dialogue between 
+    two podcast hosts (Host A and Host B) using the OpenAI API.
+
+    Args:
+        text: The source text content to convert into a podcast script.
+        api_key: The OpenAI API key for authentication.
+        max_chars: Maximum characters to process. Text will be truncated 
+            if it exceeds this limit. Defaults to 50,000.
+
+    Returns:
+        A tuple of (script_json, error_message):
+            - On success: (list[dict], None) where each dict has 
+              'speaker' ('Host A' or 'Host B') and 'text' keys
+            - On failure: (None, str) where str describes the error
+
+    Example:
+        >>> script, error = generate_podcast_script(
+        ...     text="Climate change is affecting...",
+        ...     api_key="sk-your-key"
+        ... )
+        >>> if script:
+        ...     for line in script:
+        ...         print(f"{line['speaker']}: {line['text']}")
+    """
+    try:
+        from openai import OpenAI
+    except ImportError:
+        return None, "❌ **Missing Dependency**: Please install openai (`pip install openai`)"
+
+    # Truncate text if too long
+    truncated = False
+    if len(text) > max_chars:
+        text = text[:max_chars]
+        truncated = True
+
+    system_prompt = """You are an expert podcast producer. Convert the provided source text into an engaging, natural dialogue between two hosts (Host A and Host B). 
+
+Guidelines:
+- Use short, conversational sentences
+- Include natural filler words (like 'hmm', 'exactly', 'wow', 'right', 'you know')
+- Have the hosts summarize and discuss the key points of the text
+- Make it sound like a genuine conversation with reactions and follow-ups
+- Aim for about 10-20 exchanges total
+- Start with a brief intro and end with a wrap-up
+
+Return the output as a valid JSON list of objects, where each object has:
+- 'speaker': either 'Host A' or 'Host B'
+- 'text': the dialogue line
+
+Example format:
+[
+  {"speaker": "Host A", "text": "Welcome back to the show! Today we're diving into something really interesting."},
+  {"speaker": "Host B", "text": "Oh yeah, this one's fascinating. So basically..."}
+]
+
+Return ONLY the JSON array, no other text or markdown formatting."""
+
+    try:
+        client = OpenAI(api_key=api_key)
+        
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Convert this source material into a podcast dialogue:\n\n{text}"}
+            ],
+            temperature=0.8,
+            max_tokens=4000
+        )
+        
+        content = response.choices[0].message.content.strip()
+        
+        # Clean up potential markdown code blocks
+        if content.startswith("```"):
+            lines = content.split("\n")
+            content = "\n".join(lines[1:-1] if lines[-1] == "```" else lines[1:])
+        
+        script = json.loads(content)
+        
+        # Validate structure
+        if not isinstance(script, list):
+            return None, "❌ **Parse Error**: OpenAI did not return a valid script format."
+        
+        for item in script:
+            if not isinstance(item, dict) or 'speaker' not in item or 'text' not in item:
+                return None, "❌ **Parse Error**: Script items missing required 'speaker' or 'text' fields."
+        
+        if truncated:
+            st.warning(f"⚠️ Input text was truncated to {max_chars:,} characters for processing.")
+        
+        return script, None
+        
+    except json.JSONDecodeError as e:
+        return None, f"❌ **JSON Parse Error**: Could not parse script from OpenAI response. {str(e)}"
+    except Exception as e:
+        error_str = str(e).lower()
+        if "api key" in error_str or "authentication" in error_str:
+            return None, "🔑 **Invalid API Key**: Please check your OpenAI API key."
+        elif "rate limit" in error_str or "429" in str(e):
+            return None, "⏳ **Rate Limited**: OpenAI rate limit reached. Please wait a moment and try again."
+        elif "quota" in error_str:
+            return None, "🚫 **Quota Exceeded**: Your OpenAI quota has been exceeded."
+        else:
+            return None, f"❌ **OpenAI Error**: {str(e)}"
+
+
+def synthesize_podcast_audio(
+    script_json: list,
+    voice_id_1: str,
+    voice_id_2: str,
+    elevenlabs_key: str,
+    model_id: str,
+    stability: float,
+    similarity_boost: float
+) -> tuple:
+    """Synthesize audio for each line of a podcast script.
+
+    Iterates through the script JSON and generates audio for each dialogue 
+    line, using different voices for Host A and Host B.
+
+    Args:
+        script_json: List of script dictionaries, each with 'speaker' and 'text'.
+        voice_id_1: ElevenLabs voice ID to use for Host A.
+        voice_id_2: ElevenLabs voice ID to use for Host B.
+        elevenlabs_key: The ElevenLabs API key for authentication.
+        model_id: The TTS model to use for synthesis.
+        stability: Voice stability value between 0.0 and 1.0.
+        similarity_boost: Similarity enhancement value between 0.0 and 1.0.
+
+    Returns:
+        A tuple of (audio_segments, error_message):
+            - On success: (list[io.BytesIO], None) - list of audio segments
+            - On failure: (None, str) describing the error
+
+    Side Effects:
+        - Displays a Streamlit progress bar during synthesis
+        - Makes HTTP requests to ElevenLabs API for each script line
+    """
+    audio_segments = []
+    total_lines = len(script_json)
+    
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    
+    for idx, line in enumerate(script_json):
+        speaker = line.get('speaker', 'Host A')
+        text = line.get('text', '')
+        
+        # Select voice based on speaker
+        voice_id = voice_id_1 if speaker == "Host A" else voice_id_2
+        
+        status_text.text(f"🎙️ Synthesizing line {idx + 1} of {total_lines}... ({speaker})")
+        
+        audio_bytes, error = generate_speech(
+            api_key=elevenlabs_key,
+            voice_id=voice_id,
+            text=text,
+            model_id=model_id,
+            stability=stability,
+            similarity_boost=similarity_boost
+        )
+        
+        if error:
+            progress_bar.empty()
+            status_text.empty()
+            return None, f"Error on line {idx + 1} ({speaker}): {error}"
+        
+        audio_segments.append(io.BytesIO(audio_bytes))
+        progress_bar.progress((idx + 1) / total_lines)
+    
+    progress_bar.empty()
+    status_text.empty()
+    
+    return audio_segments, None
+
+
+def stitch_audio_segments(audio_segments: list) -> tuple:
+    """Stitch multiple audio segments into a single MP3 file.
+
+    Uses pydub to concatenate all audio segments in order, producing
+    a single continuous audio track.
+
+    Args:
+        audio_segments: List of io.BytesIO objects containing MP3 audio data.
+
+    Returns:
+        A tuple of (audio_bytes, error_message):
+            - On success: (bytes, None) - the final stitched MP3
+            - On failure: (None, str) describing the error
+
+    Note:
+        Requires ffmpeg or libav to be installed on the system for pydub
+        to function. Will return an error if these dependencies are missing.
+    """
+    try:
+        from pydub import AudioSegment
+    except ImportError:
+        return None, "❌ **Missing Dependency**: Please install pydub (`pip install pydub`)"
+    
+    try:
+        combined = AudioSegment.empty()
+        
+        for segment in audio_segments:
+            segment.seek(0)  # Reset position to beginning
+            audio = AudioSegment.from_mp3(segment)
+            combined += audio
+        
+        # Export to bytes buffer
+        output_buffer = io.BytesIO()
+        combined.export(output_buffer, format="mp3")
+        output_buffer.seek(0)
+        
+        return output_buffer.read(), None
+        
+    except Exception as e:
+        error_str = str(e).lower()
+        if "ffmpeg" in error_str or "couldn't find" in error_str or "decoder" in error_str:
+            return None, (
+                "🔧 **FFmpeg Required**: pydub needs ffmpeg to process audio. "
+                "Install it with: `sudo apt install ffmpeg` (Linux) or `brew install ffmpeg` (Mac)"
+            )
+        else:
+            return None, f"❌ **Audio Processing Error**: {str(e)}"
+
+
 # --- Main Application ---
 
 def main() -> None:
@@ -429,11 +664,39 @@ def main() -> None:
         
         st.markdown("---")
         
+        # --- Podcast Mode Toggle ---
+        st.markdown("### 🎙️ Podcast Mode")
+        podcast_mode = st.toggle(
+            "Enable Deep Dive Podcast",
+            value=False,
+            help="Convert your text into a dialogue between two AI hosts"
+        )
+        
+        # OpenAI API Key (for podcast mode)
+        openai_key = ""
+        if podcast_mode:
+            openai_key = os.getenv('OPENAI_API_KEY', '')
+            if openai_key:
+                st.success("✅ OpenAI key loaded from environment")
+                masked_openai = f"{openai_key[:8]}...{openai_key[-4:]}" if len(openai_key) > 12 else "***"
+                st.caption(f"Key: `{masked_openai}`")
+            else:
+                openai_key = st.text_input(
+                    "OpenAI API Key",
+                    type="password",
+                    placeholder="sk-xxxxxxxxxxxxxxxx",
+                    help="Required for podcast script generation. Get your API key from https://platform.openai.com"
+                )
+        
+        st.markdown("---")
+        
         # --- Voice Selection ---
         st.markdown("### 🎤 Voice Selection")
         
         voices = []
         selected_voice_id = None
+        host1_voice_id = None
+        host2_voice_id = None
         
         if api_key:
             with st.spinner("Loading voices..."):
@@ -445,14 +708,40 @@ def main() -> None:
                     f"{v['name']} ({v['category'].title()})": v['voice_id'] 
                     for v in voices
                 }
+                voice_list = list(voice_options.keys())
                 
-                selected_voice = st.selectbox(
-                    "Choose a voice",
-                    options=list(voice_options.keys()),
-                    help="Select from premade or cloned voices"
-                )
-                
-                selected_voice_id = voice_options.get(selected_voice)
+                if podcast_mode:
+                    # Two voice dropdowns for podcast hosts
+                    st.caption("Select different voices for each podcast host:")
+                    
+                    selected_host1 = st.selectbox(
+                        "🅰️ Host 1 Voice",
+                        options=voice_list,
+                        index=0,
+                        help="Voice for Host A in the podcast dialogue"
+                    )
+                    host1_voice_id = voice_options.get(selected_host1)
+                    
+                    # Default Host 2 to a different voice if available
+                    default_host2_idx = min(1, len(voice_list) - 1)
+                    selected_host2 = st.selectbox(
+                        "🅱️ Host 2 Voice",
+                        options=voice_list,
+                        index=default_host2_idx,
+                        help="Voice for Host B in the podcast dialogue"
+                    )
+                    host2_voice_id = voice_options.get(selected_host2)
+                    
+                    if host1_voice_id == host2_voice_id:
+                        st.warning("💡 Consider using different voices for each host for a more natural conversation.")
+                else:
+                    # Single voice dropdown for standard mode
+                    selected_voice = st.selectbox(
+                        "Choose a voice",
+                        options=voice_list,
+                        help="Select from premade or cloned voices"
+                    )
+                    selected_voice_id = voice_options.get(selected_voice)
                 
                 # Voice count info
                 premade_count = len([v for v in voices if v['category'] == 'premade'])
@@ -549,59 +838,135 @@ def main() -> None:
     col1, col2 = st.columns(2)
     
     with col1:
+        # Determine if generation is possible based on mode
+        if podcast_mode:
+            can_generate = api_key and host1_voice_id and host2_voice_id and input_text and openai_key
+            button_label = "🎙️ Generate Podcast"
+        else:
+            can_generate = api_key and selected_voice_id and input_text
+            button_label = "🎙️ Generate Audio"
+        
         generate_button = st.button(
-            "🎙️ Generate Audio",
-            disabled=not (api_key and selected_voice_id and input_text),
+            button_label,
+            disabled=not can_generate,
             use_container_width=True
         )
     
-    # Initialize session state for audio
+    # Initialize session state for audio and script
     if 'audio_bytes' not in st.session_state:
         st.session_state.audio_bytes = None
+    if 'podcast_script' not in st.session_state:
+        st.session_state.podcast_script = None
     
     # Handle generation
     if generate_button:
         if not api_key:
             st.error("❌ Please enter your ElevenLabs API key in the sidebar.")
-        elif not selected_voice_id:
-            st.error("❌ Please select a voice from the sidebar.")
         elif not input_text.strip():
             st.error("❌ Please enter some text or upload a document.")
-        else:
-            with st.spinner("🎵 Synthesizing speech... This may take a moment."):
-                audio_bytes, error = generate_speech(
-                    api_key=api_key,
-                    voice_id=selected_voice_id,
-                    text=input_text,
-                    model_id=model_id,
-                    stability=stability,
-                    similarity_boost=similarity_boost
-                )
-            
-            if audio_bytes:
-                st.session_state.audio_bytes = audio_bytes
-                st.success("✅ Audio generated successfully!")
+        elif podcast_mode:
+            # --- PODCAST MODE GENERATION ---
+            if not openai_key:
+                st.error("❌ Please enter your OpenAI API key in the sidebar for podcast mode.")
+            elif not host1_voice_id or not host2_voice_id:
+                st.error("❌ Please select voices for both podcast hosts.")
             else:
-                st.session_state.audio_bytes = None
-                st.markdown(f'<div class="error-box">{error}</div>', unsafe_allow_html=True)
+                # Step 1: Generate podcast script
+                with st.spinner("🤖 Writing Podcast Script..."):
+                    script, script_error = generate_podcast_script(input_text, openai_key)
+                
+                if script_error:
+                    st.session_state.audio_bytes = None
+                    st.session_state.podcast_script = None
+                    st.markdown(f'<div class="error-box">{script_error}</div>', unsafe_allow_html=True)
+                else:
+                    st.session_state.podcast_script = script
+                    st.success(f"✅ Script generated with {len(script)} dialogue lines!")
+                    
+                    # Step 2: Synthesize audio for each line
+                    with st.spinner("🎙️ Recording Hosts..."):
+                        segments, synth_error = synthesize_podcast_audio(
+                            script_json=script,
+                            voice_id_1=host1_voice_id,
+                            voice_id_2=host2_voice_id,
+                            elevenlabs_key=api_key,
+                            model_id=model_id,
+                            stability=stability,
+                            similarity_boost=similarity_boost
+                        )
+                    
+                    if synth_error:
+                        st.session_state.audio_bytes = None
+                        st.markdown(f'<div class="error-box">{synth_error}</div>', unsafe_allow_html=True)
+                    else:
+                        # Step 3: Stitch audio segments
+                        with st.spinner("🎬 Stitching Final Episode..."):
+                            final_audio, stitch_error = stitch_audio_segments(segments)
+                        
+                        if stitch_error:
+                            st.session_state.audio_bytes = None
+                            st.markdown(f'<div class="error-box">{stitch_error}</div>', unsafe_allow_html=True)
+                        else:
+                            st.session_state.audio_bytes = final_audio
+                            st.success("✅ Podcast episode generated successfully!")
+        else:
+            # --- STANDARD SINGLE-VOICE MODE ---
+            if not selected_voice_id:
+                st.error("❌ Please select a voice from the sidebar.")
+            else:
+                st.session_state.podcast_script = None  # Clear any previous script
+                with st.spinner("🎵 Synthesizing speech... This may take a moment."):
+                    audio_bytes, error = generate_speech(
+                        api_key=api_key,
+                        voice_id=selected_voice_id,
+                        text=input_text,
+                        model_id=model_id,
+                        stability=stability,
+                        similarity_boost=similarity_boost
+                    )
+                
+                if audio_bytes:
+                    st.session_state.audio_bytes = audio_bytes
+                    st.success("✅ Audio generated successfully!")
+                else:
+                    st.session_state.audio_bytes = None
+                    st.markdown(f'<div class="error-box">{error}</div>', unsafe_allow_html=True)
     
     # --- Audio Playback & Download ---
     if st.session_state.audio_bytes:
-        st.markdown("### 🎧 Your Audio")
+        # Different header based on mode
+        if st.session_state.podcast_script:
+            st.markdown("### 🎧 Your Podcast Episode")
+        else:
+            st.markdown("### 🎧 Your Audio")
         
         # Audio player
         st.audio(st.session_state.audio_bytes, format='audio/mpeg')
         
-        # Download button
+        # Download button with appropriate filename
         col1, col2, col3 = st.columns([1, 1, 1])
         with col2:
+            filename = "voiceforge_podcast.mp3" if st.session_state.podcast_script else "voiceforge_audio.mp3"
             st.download_button(
                 label="⬇️ Download MP3",
                 data=st.session_state.audio_bytes,
-                file_name="voiceforge_audio.mp3",
+                file_name=filename,
                 mime="audio/mpeg",
                 use_container_width=True
             )
+        
+        # Show podcast script in expander (bonus feature)
+        if st.session_state.podcast_script:
+            with st.expander("📜 Read Along with the Script", expanded=False):
+                for idx, line in enumerate(st.session_state.podcast_script):
+                    speaker = line.get('speaker', 'Host')
+                    text = line.get('text', '')
+                    
+                    # Style differently for each host
+                    if speaker == "Host A":
+                        st.markdown(f"**🅰️ {speaker}:** {text}")
+                    else:
+                        st.markdown(f"**🅱️ {speaker}:** {text}")
     
     # --- Footer ---
     st.markdown("---")
